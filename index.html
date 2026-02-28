@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>去哪儿吃饭 · 高德版（固定网址分享）</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial}
+    header{padding:12px 16px;border-bottom:1px solid #eee;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    header input, header select{padding:10px 12px;border:1px solid #ddd;border-radius:8px}
+    header input{flex:1 1 220px}
+    header button{padding:10px 12px;border:1px solid #ddd;background:#fff;border-radius:8px;cursor:pointer}
+    header button.primary{background:#1677ff;border-color:#1677ff;color:#fff}
+    .filters{padding:12px 16px;border-bottom:1px solid #f2f2f2;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    .filters select{min-width:180px}
+    .filters input{width:90px}
+    main{display:grid;grid-template-columns:2fr 1fr}
+    #map{height:60vh;min-height:360px}
+    #sidebar{border-left:1px solid #eee;max-height:60vh;overflow:auto}
+    section{padding:12px 16px;border-top:1px solid #f2f2f2}
+    h2{margin:0 0 8px;font-size:16px}
+    ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+    li{padding:10px 12px;border:1px solid #eee;border-radius:8px;display:flex;justify-content:space-between;align-items:center}
+    .muted{color:#666;font-size:12px}
+    .badge{font-size:12px;padding:2px 6px;border-radius:999px;background:#f5f5f5;border:1px solid #eee}
+    @media (max-width: 960px){main{grid-template-columns:1fr}#sidebar{border-left:none;border-top:1px solid #eee}}
+  </style>
+</head>
+<body>
+  <header>
+    <input id="searchInput" placeholder="输入位置：北京三里屯 / 上海外滩 / 深圳南山">
+    <button id="searchBtn" class="primary">搜索位置</button>
+    <button id="locateBtn">使用我的位置</button>
+    <select id="sortSelect" title="排序">
+      <option value="default">综合</option>
+      <option value="distance_asc">距离近→远</option>
+      <option value="rating_desc">评分高→低</option>
+      <option value="cost_asc">人均低→高</option>
+      <option value="cost_desc">人均高→低</option>
+    </select>
+    <button id="randomBtn">随机推荐3家</button>
+    <span id="status" class="muted"></span>
+  </header>
+
+  <div class="filters">
+    <label>菜系
+      <select id="cuisineSelect" multiple size="3" title="按住Ctrl/⌘多选">
+        <option>川菜</option><option>粤菜</option><option>湘菜</option><option>江浙菜</option>
+        <option>东北菜</option><option>火锅</option><option>烧烤</option><option>海鲜</option>
+        <option>日本料理</option><option>韩国料理</option><option>西餐</option>
+        <option>小吃快餐</option><option>面馆</option><option>咖啡厅</option>
+        <option>面包甜点</option><option>奶茶饮品</option>
+      </select>
+    </label>
+    <label>人均¥ <input id="costMin" type="number" placeholder="最低"></label>
+    <label>至 <input id="costMax" type="number" placeholder="最高"></label>
+    <button id="applyFilterBtn">应用筛选</button>
+    <button id="clearFilterBtn">清除筛选</button>
+  </div>
+
+  <main>
+    <div id="map"></div>
+    <div id="sidebar">
+      <section>
+        <h2>附近餐饮（1公里内）</h2>
+        <div class="muted" id="circleInfo">尚未选择位置</div>
+        <ul id="resultList"></ul>
+      </section>
+      <section>
+        <h2>今日推荐</h2>
+        <ul id="pickList"></ul>
+      </section>
+    </div>
+  </main>
+
+  <script src="https://webapi.amap.com/maps?v=2.0&key=8ee6ec0d5a200c77a89ed95c2aed7fb6&plugin=AMap.Geocoder,AMap.PlaceSearch,AMap.Geolocation"></script>
+  <script>
+    const $=id=>document.getElementById(id);
+    const statusEl=$('status'), circleInfo=$('circleInfo'), resultList=$('resultList'), pickList=$('pickList');
+    const sortSelect=$('sortSelect'), cuisineSelect=$('cuisineSelect'), costMin=$('costMin'), costMax=$('costMax');
+
+    let map, geocoder, placeSearch, infoWindow;
+    let center=[108.95,34.5], centerMarker=null, circle=null;
+    let poisAll=[], pois=[], markers=[];
+
+    function setStatus(t){ statusEl.textContent=t||''; }
+    function kmInfo(lat,lng){ circleInfo.textContent=`中心点：${lat.toFixed(5)}, ${lng.toFixed(5)} · 半径：1,000 m`; }
+    function haversine(lat1, lon1, lat2, lon2){
+      const toRad=d=>d*Math.PI/180,R=6371000,dLat=toRad(lat2-lat1),dLon=toRad(lon2-lon1);
+      const a=Math.sin(dLat/2)**2+Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+      return 2*R*Math.asin(Math.sqrt(a));
+    }
+    const CUISINE_ALIASES=[
+      ['川菜','川菜','四川','辣'],['粤菜','粤菜','广东','早茶'],['湘菜','湘菜','湖南'],
+      ['江浙菜','江浙','本帮','杭帮','淮扬'],['东北菜','东北'],
+      ['火锅','火锅'],['烧烤','烧烤','串串'],['海鲜','海鲜'],
+      ['日本料理','日本','寿司','刺身'],['韩国料理','韩国','韩式'],
+      ['西餐','西餐','牛排','披萨','意面'],['小吃快餐','小吃','快餐','炸鸡','汉堡'],
+      ['面馆','面馆','拉面','面食'],['咖啡厅','咖啡'],['面包甜点','面包','甜点','蛋糕'],['奶茶饮品','奶茶','饮品','茶饮']
+    ];
+    function normalizeCuisine(typeStr){
+      const t=(typeStr||'').toLowerCase();
+      for(const row of CUISINE_ALIASES){ for(const k of row){ if(t.includes(k.toLowerCase())) return row[0]; } }
+      return '';
+    }
+
+    function init(){
+      map=new AMap.Map('map',{ zoom:5, center, viewMode:'2D' });
+      geocoder=new AMap.Geocoder();
+      placeSearch=new AMap.PlaceSearch({ type:'050000', pageSize:50, pageIndex:1, extensions:'all' });
+      infoWindow=new AMap.InfoWindow({ offset:new AMap.Pixel(0,-22) });
+    }
+
+    function setCenter(lng,lat){
+      if(centerMarker) centerMarker.setMap(null);
+      if(circle) circle.setMap(null);
+      center=[lng,lat];
+      centerMarker=new AMap.Marker({ position:center, opacity:0.7 }); centerMarker.setMap(map);
+      circle=new AMap.Circle({ center, radius:1000, strokeColor:'#1677ff', fillColor:'#1677ff', fillOpacity:0.08 }); circle.setMap(map);
+      kmInfo(lat,lng);
+      map.setFitView([centerMarker,circle], false, [60,60,60,60], 2200);
+    }
+
+    function clearPOIs(){
+      markers.forEach(m=>m.setMap(null)); markers=[];
+      poisAll=[]; pois=[];
+      resultList.innerHTML=''; pickList.innerHTML='';
+    }
+
+    function placeMarker(p){
+      const m=new AMap.Marker({ position:[p.lng,p.lat], title:p.name });
+      m.setMap(map);
+      m.on('click',()=>{
+        infoWindow.setContent(`<div><b>${p.name||'未命名餐馆'}</b><br>${p.address||''}<br>${p.cuisine? p.cuisine+' · ':''}${(p.rating??'-')}分 · 人均${p.cost? p.cost+'元':'-'} · 距离${Math.round(p.distance)}m</div>`);
+        infoWindow.open(map,[p.lng,p.lat]);
+      });
+      markers.push(m);
+    }
+
+    function renderList(){
+      resultList.innerHTML='';
+      if(!pois.length){ resultList.innerHTML='<li class="muted">未找到餐饮</li>'; return; }
+      for(const p of pois){
+        const li=document.createElement('li');
+        const left=document.createElement('div'); const right=document.createElement('div');
+        const name=document.createElement('div'); const sub=document.createElement('div');
+        name.textContent=p.name||'未命名餐馆';
+        sub.textContent=[p.cuisine||'', (p.rating? p.rating+'分':''), (p.cost? '人均'+p.cost+'元':''), (p.distance? Math.round(p.distance)+'m':''), p.address||''].filter(Boolean).join(' · ');
+        sub.className='muted';
+        left.appendChild(name); left.appendChild(sub);
+        right.className='badge'; right.textContent='餐饮';
+        li.appendChild(left); li.appendChild(right);
+        li.style.cursor='pointer';
+        li.onclick=()=>{ map.setZoomAndCenter(17,[p.lng,p.lat]); };
+        resultList.appendChild(li);
+      }
+    }
+
+    function applySort(){
+      const v=sortSelect.value;
+      if(v==='rating_desc') pois.sort((a,b)=>(b.rating||0)-(a.rating||0));
+      else if(v==='cost_asc') pois.sort((a,b)=>(a.cost??Infinity)-(b.cost??Infinity));
+      else if(v==='cost_desc') pois.sort((a,b)=>(b.cost??-Infinity)-(a.cost??-Infinity));
+      else if(v==='distance_asc') pois.sort((a,b)=>(a.distance||Infinity)-(b.distance||Infinity));
+      renderList();
+    }
+
+    function applyFilters(){
+      const selected=Array.from(cuisineSelect.selectedOptions).map(o=>o.value);
+      const minv=costMin.value?parseFloat(costMin.value):null;
+      const maxv=costMax.value?parseFloat(costMax.value):null;
+      pois=poisAll.filter(p=>{
+        const cuisineOk=!selected.length||(p.cuisine&&selected.includes(p.cuisine));
+        const minOk=(minv==null)||(p.cost!=null&&p.cost>=minv);
+        const maxOk=(maxv==null)||(p.cost!=null&&p.cost<=maxv);
+        return cuisineOk&&minOk&&maxOk;
+      });
+      applySort();
+      setStatus(`筛选后 ${pois.length} 家`);
+    }
+
+    function clearFilters(){
+      cuisineSelect.selectedIndex=-1; costMin.value=''; costMax.value='';
+      pois=poisAll.slice(); applySort();
+      setStatus(`已清除筛选，共 ${pois.length} 家`);
+    }
+
+    function randomPick(){
+      pickList.innerHTML='';
+      if(!pois.length){ pickList.innerHTML='<li class="muted">请先获取附近餐饮</li>'; return; }
+      const n=Math.min(3, pois.length); const idxs=new Set();
+      while(idxs.size<n) idxs.add(Math.floor(Math.random()*pois.length));
+      for(const i of idxs){
+        const p=pois[i];
+        const li=document.createElement('li'); const left=document.createElement('div'); const right=document.createElement('div');
+        const name=document.createElement('div'); const sub=document.createElement('div');
+        name.textContent=p.name||'未命名餐馆';
+        sub.textContent=[p.cuisine||'', (p.rating? p.rating+'分':''), (p.cost? '人均'+p.cost+'元':''), (p.distance? Math.round(p.distance)+'m':''), p.address||''].filter(Boolean).join(' · ');
+        sub.className='muted'; left.appendChild(name); left.appendChild(sub);
+        right.className='badge'; right.textContent='推荐';
+        li.appendChild(left); li.appendChild(right);
+        li.style.cursor='pointer'; li.onclick=()=>{ map.setZoomAndCenter(17,[p.lng,p.lat]); };
+        pickList.appendChild(li);
+      }
+    }
+
+    function mapPOIs(list){
+      markers.forEach(m=>m.setMap(null)); markers=[];
+      poisAll=[];
+      for(const e of list){
+        if(!e.location) continue;
+        const lng=e.location.lng, lat=e.location.lat;
+        const p={
+          name:e.name||'',
+          lng, lat,
+          address:e.address||'',
+          rating: e.biz_ext && e.biz_ext.rating ? parseFloat(e.biz_ext.rating) : null,
+          cost: e.biz_ext && e.biz_ext.cost ? parseFloat(e.biz_ext.cost) : null,
+          cuisine: normalizeCuisine(e.type||''),
+          distance: center ? haversine(center[1], center[0], lat, lng) : null
+        };
+        placeMarker(p); poisAll.push(p);
+      }
+      pois=poisAll.slice();
+      setStatus(`共找到 ${pois.length} 家餐饮`);
+      applySort();
+    }
+
+    function searchAround(lng,lat){
+      setCenter(lng,lat);
+      setStatus('正在获取附近餐饮…');
+      placeSearch.searchNearBy('', new AMap.LngLat(lng,lat), 1000, (status, result)=>{
+        if(status==='complete' && result && result.poiList && result.poiList.pois){
+          mapPOIs(result.poiList.pois);
+        }else{
+          setStatus('未找到餐饮'); mapPOIs([]);
+        }
+      });
+    }
+
+    function runSearchByText(){
+      const q=$('searchInput').value.trim();
+      if(!q){ setStatus('请输入位置'); return; }
+      clearPOIs(); setStatus('正在地理编码…');
+      geocoder.getLocation(q,(status,result)=>{
+        if(status==='complete' && result && result.geocodes && result.geocodes.length){
+          const loc=result.geocodes[0].location;
+          searchAround(loc.lng, loc.lat);
+        }else setStatus('未找到该位置');
+      });
+    }
+
+    function runSearchByGeo(){
+      clearPOIs(); setStatus('正在获取当前位置…');
+      const geo=new AMap.Geolocation({ enableHighAccuracy:true, timeout:10000 });
+      geo.getCurrentPosition((status, result)=>{
+        if(status==='complete' && result && result.position){
+          searchAround(result.position.lng, result.position.lat);
+        }else if(navigator.geolocation){
+          navigator.geolocation.getCurrentPosition(pos=>{
+            searchAround(pos.coords.longitude, pos.coords.latitude);
+          }, err=> setStatus('定位失败：'+err.message), { enableHighAccuracy:true, timeout:10000 });
+        }else setStatus('浏览器不支持定位');
+      });
+    }
+
+    $('searchBtn').onclick=runSearchByText;
+    $('locateBtn').onclick=runSearchByGeo;
+    $('randomBtn').onclick=randomPick;
+    $('applyFilterBtn').onclick=applyFilters;
+    $('clearFilterBtn').onclick=clearFilters;
+    sortSelect.onchange=applySort;
+
+    function setStatus(t){ statusEl.textContent=t||''; }
+
+    init();
+  </script>
+</body>
+</html>
